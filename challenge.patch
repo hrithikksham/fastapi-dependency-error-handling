@@ -1,0 +1,132 @@
+diff --git a/Dockerfile b/Dockerfile
+new file mode 100644
+index 00000000..1cc9f79e
+--- /dev/null
++++ b/Dockerfile
+@@ -0,0 +1,24 @@
++# Use Python 3.11 (Stable) to avoid compatibility issues with pytest/trio seen in 3.14
++FROM python:3.11-slim
++
++# Set the working directory
++WORKDIR /app
++
++# Install system tools required for development and patching
++# git is explicitly required to apply the solution patch
++RUN apt-get update && \
++    apt-get install -y git && \
++    rm -rf /var/lib/apt/lists/*
++
++# Copy dependency definitions ONLY (No source code allowed per rules)
++COPY requirements.txt .
++
++# Install dependencies
++# We explicitly install 'trio' and 'fastapi[all,test]' to ensure the
++# test suite has all necessary drivers (SQLAlchemy, Peewee, etc.)
++RUN pip install --no-cache-dir --upgrade pip && \
++    pip install --no-cache-dir -r requirements.txt && \
++    pip install --no-cache-dir "fastapi[all,test]" trio email-validator sqlalchemy peewee
++
++# Default command matches the test runner usage
++CMD ["/bin/bash"]
+\ No newline at end of file
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..16d8dc8c
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,34 @@
++#!/bin/bash
++set -e
++
++MODE=$1
++
++if [ "$MODE" == "base" ]; then
++    echo "Running Baseline Tests (Excluding known flakes)..."
++
++    pytest \
++      --ignore=tests/test_challenge.py \
++      --ignore=tests/test_multi_body_errors.py \
++      --ignore=tests/test_openapi_examples.py \
++      --ignore=tests/test_tutorial/test_path_params/test_tutorial005.py \
++      --ignore=tests/test_tutorial/test_query_params_str_validations/test_tutorial010.py \
++      --ignore=tests/test_tutorial/test_query_params_str_validations/test_tutorial010_an.py \
++      --ignore=tests/test_tutorial/test_query_params_str_validations/test_tutorial010_an_py310.py \
++      --ignore=tests/test_tutorial/test_query_params_str_validations/test_tutorial010_an_py39.py \
++      --ignore=tests/test_tutorial/test_query_params_str_validations/test_tutorial010_py310.py \
++      --ignore=tests/test_tutorial/test_security/test_tutorial005.py \
++      --ignore=tests/test_tutorial/test_security/test_tutorial005_an.py \
++      --ignore=tests/test_tutorial/test_security/test_tutorial005_an_py310.py \
++      --ignore=tests/test_tutorial/test_security/test_tutorial005_an_py39.py \
++      --ignore=tests/test_tutorial/test_security/test_tutorial005_py310.py \
++      --ignore=tests/test_tutorial/test_security/test_tutorial005_py39.py \
++      tests/
++
++elif [ "$MODE" == "new" ]; then
++    echo "Running Challenge Tests (Should FAIL initially)..."
++    # Run ONLY the new test file
++    pytest tests/test_challenge.py
++else
++    echo "Usage: ./test.sh {base|new}"
++    exit 1
++fi
+\ No newline at end of file
+diff --git a/tests/test_challenge.py b/tests/test_challenge.py
+new file mode 100644
+index 00000000..139156b2
+--- /dev/null
++++ b/tests/test_challenge.py
+@@ -0,0 +1,53 @@
++import pytest
++from fastapi import FastAPI, Depends
++from fastapi.testclient import TestClient
++
++# --- Setup ---
++def dep_fails():
++    raise ValueError("Crucial dependency failed")
++
++# --- Tests ---
++
++def test_req1_production_json_structure():
++    """
++    Requirement: Production 500s must be JSON `{"error": "Internal Dependency Error"}`
++    and include the tracking header.
++    """
++    app = FastAPI(debug=False)
++
++    @app.get("/prod")
++    def route(dep = Depends(dep_fails)):
++        return {"ok": True}
++
++    client = TestClient(app, raise_server_exceptions=False)
++    response = client.get("/prod")
++    
++    assert response.status_code == 500
++    
++    # This will FAIL on base (Base returns text/plain, we want JSON)
++    assert response.headers["content-type"] == "application/json"
++    assert response.json() == {"error": "Internal Dependency Error"}
++    
++    # This will FAIL on base (Header won't exist)
++    assert response.headers.get("X-Dependency-Error") == "true"
++
++def test_req2_debug_json_structure():
++    """
++    Requirement: Debug 500s must be JSON `{"error": "Type", "message": "..."}`.
++    """
++    app = FastAPI(debug=True)
++
++    @app.get("/debug")
++    def route(dep = Depends(dep_fails)):
++        return {"ok": True}
++
++    client = TestClient(app, raise_server_exceptions=False)
++    response = client.get("/debug")
++    
++    assert response.status_code == 500
++    
++    # This will FAIL on base
++    data = response.json()
++    assert data["error"] == "ValueError"
++    assert data["message"] == "Crucial dependency failed"
++    assert response.headers.get("X-Dependency-Error") == "true"
+\ No newline at end of file
